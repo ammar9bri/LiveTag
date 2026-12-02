@@ -163,12 +163,13 @@
         <button class="b go" id="btnJoin">Connect</button>
       </div>
       <div class="mut" style="margin-top:6px">Type the 6-letter code shown on the analyst's screen.</div>
+      <div class="row" style="margin-top:10px"><span class="pill" id="benchQueue">No clips waiting</span></div>
     </div>
     <div class="card list" id="listB" style="padding:0">
       <div class="filters" id="filtB"></div>
       <div id="itemsB"></div>
     </div>
-    <div class="row"><button class="b" id="csvB">Export tags (CSV)</button></div>
+    <div class="row"><button class="b" id="csvB">Export tags (CSV)</button><button class="b" id="btnClear" style="margin-left:auto">Clear clips</button></div>
   </div>
 </main>
 
@@ -340,9 +341,9 @@ async function startRecording(resume){
   if(LT){
     // Mac app: the full match is appended straight to a real file on disk – nothing is lost if anything crashes
     if(resume){ recWall=resume.recWall; const r=await LT.resumeSession(); sessionDir=r.dir; }
-    else { recWall=Date.now(); const r=await LT.startSession({ext, recWall, camId:$('camSel').value, micId:$('micSel').value, saveFull:$('saveFull').checked}); sessionDir=r.dir; }
+    else { recWall=Date.now(); SESSION=uid(); save('lt_session',SESSION); const r=await LT.startSession({ext, recWall, camId:$('camSel').value, micId:$('micSel').value, saveFull:$('saveFull').checked}); sessionDir=r.dir; }
   } else {
-    recWall=Date.now();
+    recWall=Date.now(); SESSION=uid(); save('lt_session',SESSION);
     if($('saveFull').checked && window.showSaveFilePicker){
       try{
         const d=new Date(), name=`Match_${d.toISOString().slice(0,16).replace(/[:T]/g,'-')}.${ext}`;
@@ -429,14 +430,14 @@ async function cutClip(tg, pre){
   }
   clips[tg.id]=c; trimClipMemory();
   tg.ready=true; renderListA(); persistTags();
-  if($('autoSend').checked) shareTag(tg.id);
+  broadcast({type:'tag', tag:meta(tg)});        // the bench fetches it itself, in match-time order
 }
 
 function addTag(td, btn){
   if(btn){ btn.classList.add('flash'); setTimeout(()=>btn.classList.remove('flash'),150); }
   if(!recording) return toast('Start recording to tag');
   const t=recNow();
-  const tg={id:uid(), name:td.name, color:td.color, t, pre:td.pre, post:td.post, ready:false, sent:false};
+  const tg={id:uid(), name:td.name, color:td.color, t, pre:td.pre, post:td.post, ready:false, sent:false, offered:$('autoSend').checked};
   tags.push(tg);
   renderListA(); persistTags();
   broadcast({type:'tag', tag:meta(tg)});
@@ -453,14 +454,16 @@ function persistTags(){
   LT.saveTags(tags.map(t=>({...meta(t), path:clips[t.id]&&clips[t.id].path||null, inPt:clips[t.id]?.inPt, outPt:clips[t.id]?.outPt, sent:t.sent})), tagsXml(tags));
 }
 async function clipBuffer(c){ return c.blob ? await c.blob.arrayBuffer() : await LT.readClip(c.path); }
-const meta = tg => ({id:tg.id, name:tg.name, color:tg.color, t:tg.t, pre:tg.pre, post:tg.post, ready:tg.ready});
+// one id per recorded match, so the bench can tell this match from an earlier one
+let SESSION = load('lt_session','') || uid(); save('lt_session', SESSION);
+const meta = tg => ({id:tg.id, name:tg.name, color:tg.color, t:tg.t, pre:tg.pre, post:tg.post, ready:tg.ready, offered:!!tg.offered, session:SESSION});
 
 function renderListA(){
   const L=$('listA');
   L.innerHTML = tags.length ? '' : '<div class="mut" style="padding:12px">Tags appear here.</div>';
   [...tags].reverse().forEach(tg=>{
     const d=document.createElement('div'); d.className='item';
-    const st = tg.sent ? '<span class="pill sent">sent</span>' : tg.ready ? '<span class="pill ok">clip ready</span>' : tg.failed ? '<span class="pill">no clip</span>' : `<span class="pill wait">${tg.post?'+'+tg.post+'s…':'cutting…'}</span>`;
+    const st = tg.sent ? '<span class="pill sent">on bench</span>' : (tg.ready && tg.offered) ? '<span class="pill ok">ready for bench</span>' : tg.ready ? '<span class="pill ok">clip ready</span>' : tg.failed ? '<span class="pill">no clip</span>' : `<span class="pill wait">${tg.post?'+'+tg.post+'s…':'cutting…'}</span>`;
     d.innerHTML=`<div class="sw" style="background:${tg.color}"></div><div class="t">${fmt(tg.t)}</div><div class="n">${tg.name} <span class="mut">${tg.pre}s</span></div>${st}
       <button class="ib" title="Send to bench" data-a="send">➤</button><button class="ib" title="${LT?'Show clip in Finder':'Download clip'}" data-a="dl">⬇</button><button class="ib" title="Delete" data-a="del">✕</button>`;
     d.onclick=e=>{
@@ -526,7 +529,13 @@ function goLive(){
     });
     conn.on('data',d=>{
       conn._seen=now();
-      if(d && d.type==='getClip' && clips[d.id]) sendClip(conn,d.id);
+      if(!d) return;
+      if(d.type==='getClip') sendClipFrom(conn, d.id, d.from|0);
+      else if(d.type==='got' || d.type==='haveList'){
+        const ids=d.type==='got'?[d.id]:(d.ids||[]); let ch=false;
+        ids.forEach(id=>{ const tg=tags.find(t=>t.id===id); if(tg && !tg.sent){ tg.sent=true; ch=true; } });
+        if(ch){ renderListA(); persistTags(); }
+      }
     });
     const drop=()=>{ if(conns.delete(conn)) updCount(); };
     conn.on('close',drop); conn.on('error',drop);
@@ -550,34 +559,64 @@ function updCount(){
 }
 $('btnCopy').onclick=()=>{ navigator.clipboard.writeText($('roomCode').textContent); toast('Code copied'); };
 function broadcast(msg){ conns.forEach(c=>{ try{ c.open && c.send(msg); }catch(e){} }); }
+// offer a clip to the bench (automatic when "Send every tag automatically" is on, or with ➤)
 function shareTag(id, manual){
   const tg=tags.find(t=>t.id===id); if(!tg) return;
-  if(!conns.size){ if(manual) toast('No bench device connected'); return; }
+  tg.offered=true; renderListA(); persistTags();
   broadcast({type:'tag', tag:meta(tg)});
-  conns.forEach(c=>sendClip(c,id));
-  tg.sent=true; renderListA(); persistTags();
+  if(manual) toast(conns.size ? 'Sent to the bench' : 'The bench will get it when it connects');
 }
-const sendQ=new WeakMap();
-function sendClip(conn,id){
-  const prev=sendQ.get(conn)||Promise.resolve();
-  const p=prev.then(async()=>{
-    const c=clips[id]; if(!c||!conn.open) return;
-    const buf=await clipBuffer(c); const n=Math.ceil(buf.byteLength/CHUNK);
-    conn.send({type:'clipStart', id, n, size:buf.byteLength, mime:c.mime, ext:c.ext, inPt:c.inPt, outPt:c.outPt});
-    for(let i=0;i<n;i++){
-      while(conn.dataChannel && conn.dataChannel.bufferedAmount>1_500_000) await sleep(30);
-      if(!conn.open) return;
-      conn.send({type:'chunk', id, i, data:buf.slice(i*CHUNK,(i+1)*CHUNK)});
-    }
-    conn.send({type:'clipEnd', id});
-  }).catch(e=>console.error(e));
-  sendQ.set(conn,p); return p;
+// send one clip to one bench, starting at chunk `from` (lets a half-received clip carry on).
+// A new request on the same link replaces the one in progress, so nothing is sent twice.
+async function sendClipFrom(conn, id, from){
+  const tok=(conn._tok=(conn._tok||0)+1);
+  const c=clips[id];
+  if(!c){ try{ conn.send({type:'noClip', id}); }catch(e){} return; }
+  let buf; try{ buf=await clipBuffer(c); }catch(e){ try{ conn.send({type:'noClip', id}); }catch(_){} return; }
+  if(conn._tok!==tok || !conn.open) return;
+  const n=Math.ceil(buf.byteLength/CHUNK);
+  conn.send({type:'clipStart', id, n, size:buf.byteLength, mime:c.mime, ext:c.ext, inPt:c.inPt, outPt:c.outPt, from});
+  for(let i=Math.max(0,from);i<n;i++){
+    while(conn.open && conn.dataChannel && conn.dataChannel.bufferedAmount>1_000_000){ if(conn._tok!==tok) return; await sleep(25); }
+    if(conn._tok!==tok || !conn.open) return;
+    try{ conn.send({type:'chunk', id, i, data:buf.slice(i*CHUNK,(i+1)*CHUNK)}); }catch(e){ return; }
+  }
+  if(conn._tok===tok && conn.open) conn.send({type:'clipEnd', id});
 }
 
 /* ======================== BENCH ======================== */
 let benchPeer=null, benchConn=null, benchCode='', wantConnected=false, dialAt=0, nextDialAt=0, fails=0, bSeen=0;
-const bTags=[]; const bClips={}; const incoming={};
-let filter=null, curId=null, stopAt=null;
+let bTags=[];                 // {id,name,color,t,pre,post,ready,offered,session,have,clip:{inPt,outPt,ext,mime}}
+let curSession='';
+const partial={};            // half-received clips, kept across reconnects: id -> {parts,got,n,size,mime,ext,inPt,outPt}
+let active=null;              // clip being fetched right now: {id, at(last progress), tries}
+let front=[];                 // clips the bench tapped: fetched next
+let filter=null, curId=null, curUrl=null, stopAt=null;
+const STALL=15000;            // no progress for 15 s -> ask again (continues where it stopped)
+const memClips=new Map();     // fallback if device storage is unavailable
+const stats={starts:{}, resumes:0, retries:0, order:[]};   // for testing
+
+/* ---- clip storage on the device (IndexedDB) ---- */
+const DB=(()=>{
+  let p=null;
+  const open=()=>p||(p=new Promise((res,rej)=>{
+    const r=indexedDB.open('livetag-bench',1);
+    r.onupgradeneeded=()=>{ const db=r.result; if(!db.objectStoreNames.contains('clips')) db.createObjectStore('clips'); if(!db.objectStoreNames.contains('lists')) db.createObjectStore('lists'); };
+    r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
+  }));
+  const tx=async(store,mode,fn)=>{ const db=await open(); return new Promise((res,rej)=>{ const t=db.transaction(store,mode); let out; const q=fn(t.objectStore(store)); if(q) q.onsuccess=()=>{ out=q.result; }; t.oncomplete=()=>res(out); t.onerror=t.onabort=()=>rej(t.error); }); };
+  return { get:(st,k)=>tx(st,'readonly',s=>s.get(k)), put:(st,k,v)=>tx(st,'readwrite',s=>s.put(v,k)), del:(st,k)=>tx(st,'readwrite',s=>s.delete(k)), clear:st=>tx(st,'readwrite',s=>s.clear()) };
+})();
+try{ navigator.storage && navigator.storage.persist && navigator.storage.persist(); }catch(e){}
+async function storeClip(id, rec){ try{ await DB.put('clips', id, rec); }catch(e){ console.warn('storage full/unavailable – keeping clip in memory', e); memClips.set(id, rec); } }
+async function loadClip(id){ if(memClips.has(id)) return memClips.get(id); try{ return await DB.get('clips', id); }catch(e){ return null; } }
+async function dropClip(id){ memClips.delete(id); try{ await DB.del('clips', id); }catch(e){} }
+let saveTimer=null;
+function saveList(){ clearTimeout(saveTimer); saveTimer=setTimeout(()=>{ DB.put('lists','state',{code:benchCode||load('lt_bcode',''), curSession, tags:bTags}).catch(()=>{}); }, 300); }
+async function restoreList(){
+  try{ const st=await DB.get('lists','state'); if(st && Array.isArray(st.tags)){ bTags=st.tags; curSession=st.curSession||''; } }catch(e){}
+  renderListB();
+}
 
 $('codeIn').value=load('lt_bcode','');
 $('btnJoin').onclick=()=>{
@@ -593,9 +632,8 @@ $('btnJoin').onclick=()=>{
   keepAwake(); benchTick();
 };
 function closeBenchConn(){
-  const c=benchConn; benchConn=null;
+  const c=benchConn; benchConn=null; active=null;     // half-received data stays in `partial`
   if(c){ try{ c.close(); }catch(e){} }
-  for(const k in incoming) delete incoming[k];     // half-received clips will be requested again
   renderListB();
 }
 function makeBenchPeer(){
@@ -627,8 +665,10 @@ function benchTick(){
   p._lostAt=0;
   if(!p.open){ if(now()-p._born>15000) makeBenchPeer(); return; }
   if(benchConn && benchConn.open){
-    if(now()-bSeen>HB_DEAD){ setNet('wait','Link lost – reconnecting…'); closeBenchConn(); nextDialAt=0; }
-    else { try{ benchConn.send({type:'ping'}); }catch(e){} }
+    if(now()-bSeen>HB_DEAD){ setNet('wait','Link lost – reconnecting…'); closeBenchConn(); nextDialAt=0; return; }
+    try{ benchConn.send({type:'ping'}); }catch(e){}
+    if(active && now()-active.at>STALL){ stats.retries++; request(active.id); }   // stuck clip: ask again
+    else pump();
     return;
   }
   if(benchConn){                                   // attempt in progress
@@ -644,100 +684,195 @@ document.addEventListener('visibilitychange',()=>{
   keepAwake();
   if(wantConnected){ if(benchConn && benchConn.open && now()-bSeen>6000) closeBenchConn(); nextDialAt=0; benchTick(); }
 });
-function requestMissing(){
+
+/* ---- download queue: one clip at a time, in match-time order; tapped clips go first ---- */
+const wanted = t => t.session===curSession && t.ready && t.offered && !t.have;
+function queueOrder(){
+  const q=[];
+  front.forEach(id=>{ const t=bTags.find(x=>x.id===id); if(t && wanted(t) && !q.includes(t)) q.push(t); });
+  bTags.filter(wanted).sort((a,b)=>a.t-b.t).forEach(t=>{ if(!q.includes(t)) q.push(t); });
+  return q.filter(t=>!(active && active.id===t.id));
+}
+function firstMissing(p){ let i=0; while(i<p.n && p.parts[i]) i++; return i; }
+function request(id){
   if(!(benchConn&&benchConn.open)) return;
-  bTags.filter(t=>t.ready && !t.have && !incoming[t.id]).forEach(t=>benchConn.send({type:'getClip', id:t.id}));
+  const p=partial[id]; const from=p?firstMissing(p):0;
+  if(from>0) stats.resumes++;
+  active={id, at:now(), tries:(active&&active.id===id?active.tries+1:1)};
+  front=front.filter(x=>x!==id);
+  try{ benchConn.send({type:'getClip', id, from}); }catch(e){}
+  renderListB();
+}
+function pump(){
+  if(!(benchConn&&benchConn.open) || active) return;
+  const next=queueOrder()[0]; if(next) request(next.id);
+}
+let renderSoon=null;
+function renderLater(){ if(!renderSoon) renderSoon=setTimeout(()=>{ renderSoon=null; renderListB(); },250); }
+
+function mergeTag(m){
+  let t=bTags.find(x=>x.id===m.id);
+  if(m.session && m.session!==curSession){ curSession=m.session; }      // a new match: earlier clips move to "Earlier"
+  if(!t){ t={...m, have:false}; bTags.push(t); return {t, isNew:true}; }
+  Object.assign(t, {name:m.name,color:m.color,t:m.t,pre:m.pre,post:m.post,ready:m.ready,offered:m.offered,session:m.session||t.session});
+  return {t, isNew:false};
 }
 function onBenchData(d){
   if(!d||!d.type) return;
   if(d.type==='hello'){
-    d.tags.forEach(t=>{ const x=bTags.find(y=>y.id===t.id); if(!x) bTags.push({...t, have:false}); else x.ready=t.ready; });
-    renderListB(); requestMissing();
+    if(d.tags.length){ const sess=d.tags[d.tags.length-1].session; if(sess) curSession=sess; }
+    d.tags.forEach(m=>mergeTag(m));
+    // tell the analyst which clips this iPad already has (confirmations can be lost during a drop)
+    try{ benchConn.send({type:'haveList', ids:bTags.filter(t=>t.have && t.session===curSession).map(t=>t.id)}); }catch(e){}
+    saveList(); renderListB(); pump();
   }
   else if(d.type==='tag'){
-    let t=bTags.find(x=>x.id===d.tag.id);
-    if(!t){ t={...d.tag, have:false}; bTags.push(t); toast('New tag: '+t.name); } else Object.assign(t,d.tag);
-    renderListB();
+    const {t,isNew}=mergeTag(d.tag); if(isNew) toast('New tag: '+t.name);
+    saveList(); renderListB(); pump();
   }
-  else if(d.type==='del'){ const i=bTags.findIndex(x=>x.id===d.id); if(i>=0) bTags.splice(i,1); delete bClips[d.id]; renderListB(); }
-  else if(d.type==='clipStart'){ incoming[d.id]={...d, parts:new Array(d.n), got:0}; renderListB(); }
+  else if(d.type==='del'){
+    const i=bTags.findIndex(x=>x.id===d.id); if(i>=0) bTags.splice(i,1);
+    delete partial[d.id]; dropClip(d.id); if(active&&active.id===d.id) active=null;
+    saveList(); renderListB(); pump();
+  }
+  else if(d.type==='noClip'){                                   // analyst no longer has it
+    const t=bTags.find(x=>x.id===d.id); if(t){ t.offered=false; t.gone=true; }
+    if(active&&active.id===d.id) active=null; saveList(); renderListB(); pump();
+  }
+  else if(d.type==='clipStart'){
+    let p=partial[d.id];
+    if(!p || p.size!==d.size || p.n!==d.n) p=partial[d.id]={parts:new Array(d.n), got:0, n:d.n, size:d.size};
+    Object.assign(p,{mime:d.mime, ext:d.ext, inPt:d.inPt, outPt:d.outPt});
+    stats.starts[d.id]=(stats.starts[d.id]||0)+1;
+    if(active&&active.id===d.id) active.at=now();
+    renderLater();
+  }
   else if(d.type==='chunk'){
-    const inc=incoming[d.id]; if(!inc) return;
-    if(!inc.parts[d.i]){ inc.parts[d.i]=d.data; inc.got++; }
-    if(inc.got%20===0) renderListB();
+    const p=partial[d.id]; if(!p) return;
+    if(!p.parts[d.i]){ p.parts[d.i]=d.data; p.got++; }
+    if(active&&active.id===d.id) active.at=now();
+    renderLater();
   }
   else if(d.type==='clipEnd'){
-    const inc=incoming[d.id]; if(!inc) return; delete incoming[d.id];
-    if(inc.got<inc.n){ benchConn.send({type:'getClip', id:d.id}); return; }
-    const blob=new Blob(inc.parts,{type:inc.mime});
-    if(bClips[d.id]) URL.revokeObjectURL(bClips[d.id].url);
-    bClips[d.id]={blob, url:URL.createObjectURL(blob), inPt:inc.inPt, outPt:inc.outPt, ext:inc.ext, at:now()};
-    const t=bTags.find(x=>x.id===d.id); if(t) t.have=true;
-    // keep the bench (iPad) light: only the newest 40 clips stay in memory, older ones re-download when tapped
-    const held=Object.entries(bClips).sort((a,b)=>a[1].at-b[1].at);
-    held.slice(0,Math.max(0,held.length-40)).forEach(([id,c])=>{ if(id===curId) return; URL.revokeObjectURL(c.url); delete bClips[id]; const x=bTags.find(y=>y.id===id); if(x) x.have=false; });
-    renderListB();
-    if($('autoPlay').checked && (!curId || $('player').paused)) playClip(d.id);
+    const p=partial[d.id]; if(!p) return;
+    if(p.got<p.n){ request(d.id); return; }                    // a piece is missing: ask from there
+    finishClip(d.id);
   }
 }
+async function finishClip(id){
+  const p=partial[id], t=bTags.find(x=>x.id===id);
+  if(!p || !t || t.have) { if(active&&active.id===id) active=null; pump(); return; }
+  const buf=await new Blob(p.parts).arrayBuffer();
+  await storeClip(id,{buf, mime:p.mime, ext:p.ext, inPt:p.inPt, outPt:p.outPt});
+  delete partial[id];
+  t.have=true; t.clip={inPt:p.inPt, outPt:p.outPt, ext:p.ext, mime:p.mime};
+  stats.order.push(id);
+  if(active&&active.id===id) active=null;
+  try{ benchConn && benchConn.open && benchConn.send({type:'got', id}); }catch(e){}
+  saveList(); renderListB(); pump();
+  if($('autoPlay').checked && (!curId || $('player').paused)) playClip(id);
+}
+
+/* ---- list and status ---- */
+const visibleB=()=> filter==='__old' ? bTags.filter(t=>t.session!==curSession)
+                                    : bTags.filter(t=>t.session===curSession && (!filter||t.name===filter));
 function renderListB(){
-  const names=[...new Set(bTags.map(t=>t.name))];
-  $('filtB').innerHTML = `<button class="${filter?'':'on'}" data-f="">All (${bTags.length})</button>` +
-    names.map(n=>`<button class="${filter===n?'on':''}" data-f="${n}">${n} (${bTags.filter(t=>t.name===n).length})</button>`).join('');
+  const cur=bTags.filter(t=>t.session===curSession), old=bTags.length-cur.length;
+  const names=[...new Set(cur.map(t=>t.name))];
+  $('filtB').innerHTML = `<button class="${filter?'':'on'}" data-f="">All (${cur.length})</button>` +
+    names.map(n=>`<button class="${filter===n?'on':''}" data-f="${n}">${n} (${cur.filter(t=>t.name===n).length})</button>`).join('') +
+    (old?`<button class="${filter==='__old'?'on':''}" data-f="__old">Earlier matches (${old})</button>`:'');
   $('filtB').querySelectorAll('button').forEach(b=>b.onclick=()=>{ filter=b.dataset.f||null; renderListB(); });
+  const online=!!(benchConn&&benchConn.open);
+  const q=queueOrder(); const pos=new Map(q.map((t,i)=>[t.id,i+1]));
   const L=$('itemsB'); L.innerHTML='';
   const shown=visibleB();
   if(!shown.length) L.innerHTML='<div class="mut" style="padding:12px">Tags from the analyst appear here.</div>';
   [...shown].reverse().forEach(t=>{
-    const inc=incoming[t.id];
-    const st = t.have ? '<span class="pill ok">▶ ready</span>' : inc ? `<span class="pill wait">receiving ${Math.round(100*inc.got/inc.n)}%</span>` : t.ready ? '<span class="pill">tap to get</span>' : '<span class="pill wait">cutting…</span>';
+    const p=partial[t.id], pct=p?Math.round(100*p.got/p.n):0;
+    let st;
+    if(t.have) st='<span class="pill ok">▶ ready</span>';
+    else if(active && active.id===t.id) st=`<span class="pill wait">receiving ${pct}%</span>`;
+    else if(t.gone) st='<span class="pill">not available</span>';
+    else if(!t.ready) st='<span class="pill wait">cutting…</span>';
+    else if(!t.offered) st='<span class="pill">not sent yet</span>';
+    else if(t.session!==curSession) st='<span class="pill">not on this iPad</span>';
+    else if(!online) st=`<span class="pill wait">${p&&p.got?'paused '+pct+'%':'waiting'} · offline</span>`;
+    else st=`<span class="pill wait">${p&&p.got?pct+'% · ':''}waiting #${pos.get(t.id)||'–'}</span>`;
     const d=document.createElement('div'); d.className='item'+(t.id===curId?' sel':'');
     d.innerHTML=`<div class="sw" style="background:${t.color}"></div><div class="t">${fmt(t.t)}</div><div class="n">${t.name}${t.pre?` <span class="mut">${t.pre}s</span>`:''}</div>${st}`;
-    d.onclick=()=>{ if(bClips[t.id]) playClip(t.id); else if(t.ready && benchConn&&benchConn.open && !incoming[t.id]){ benchConn.send({type:'getClip',id:t.id}); toast('Requesting clip…'); } };
+    d.onclick=()=>{
+      if(t.have) return playClip(t.id);
+      if(active && active.id===t.id) return toast('Arriving now…');
+      if(!wanted(t)) return toast(!t.ready?'Still being cut':'This clip has not been sent to the bench');
+      front=[t.id, ...front.filter(x=>x!==t.id)]; toast(online?'Next in line':'Will come first when connected'); renderListB(); pump();
+    };
     L.appendChild(d);
   });
+  const waiting=q.length, recv=active?1:0;
+  $('benchQueue').textContent = waiting||recv ? `${recv?'Receiving 1 clip · ':''}${waiting} waiting${online?'':' (offline)'}` : 'No clips waiting';
+  $('benchQueue').className = 'pill '+(waiting||recv ? 'wait':'ok');
 }
-const visibleB=()=>bTags.filter(t=>!filter||t.name===filter);
 
 async function playClip(id){
-  const c=bClips[id], t=bTags.find(x=>x.id===id); if(!c) return;
+  const t=bTags.find(x=>x.id===id); if(!t||!t.have) return;
+  const rec=await loadClip(id);
+  if(!rec){ t.have=false; saveList(); renderListB(); pump(); return toast('Clip missing on this iPad – fetching again'); }
   curId=id; const v=$('player');
   $('nowPlaying').innerHTML=`<span style="color:${t.color}">■</span> ${t.name} — ${fmt(t.t)}`;
   $('btnReplay').disabled=false; $('btnDl').disabled=false;
   stopAt=null;
-  v.src=c.url;
+  if(curUrl) URL.revokeObjectURL(curUrl);
+  curUrl=URL.createObjectURL(new Blob([rec.buf],{type:rec.mime||'video/mp4'}));
+  v.src=curUrl;
   await new Promise(r=>v.addEventListener('loadedmetadata',r,{once:true}));
   if(!isFinite(v.duration)){ // recorder files sometimes have no duration: force it so seeking works
     v.currentTime=1e7; await new Promise(r=>v.addEventListener('durationchange',r,{once:true})).catch(()=>{}); await sleep(50);
   }
-  v.currentTime=c.inPt; stopAt=c.outPt;
+  v.currentTime=rec.inPt||0; stopAt=rec.outPt;
   try{ await v.play(); }catch(e){}
   renderListB();
 }
 $('player').addEventListener('timeupdate',()=>{ const v=$('player'); if(stopAt!=null && v.currentTime>=stopAt){ v.pause(); stopAt=null; } });
 $('btnReplay').onclick=()=>curId&&playClip(curId);
-function step(dir){ const ids=visibleB().filter(t=>bClips[t.id]).map(t=>t.id); if(!ids.length) return; let i=ids.indexOf(curId); i = i<0 ? ids.length-1 : Math.min(ids.length-1,Math.max(0,i+dir)); playClip(ids[i]); }
+function step(dir){ const ids=visibleB().filter(t=>t.have).map(t=>t.id); if(!ids.length) return; let i=ids.indexOf(curId); i = i<0 ? ids.length-1 : Math.min(ids.length-1,Math.max(0,i+dir)); playClip(ids[i]); }
 $('btnPrev').onclick=()=>step(-1); $('btnNext').onclick=()=>step(1);
+
+// Clear clips: tap twice (removes every clip stored on this device)
+let clearArmed=0;
+$('btnClear').onclick=async()=>{
+  if(now()-clearArmed>4000){ clearArmed=now(); $('btnClear').textContent='Tap again to clear'; setTimeout(()=>{ if(now()-clearArmed>=4000) $('btnClear').textContent='Clear clips'; },4100); return; }
+  clearArmed=0; $('btnClear').textContent='Clear clips';
+  try{ await DB.clear('clips'); }catch(e){} memClips.clear();
+  for(const k in partial) delete partial[k];
+  if(curUrl){ URL.revokeObjectURL(curUrl); curUrl=null; } curId=null; stopAt=null; $('player').removeAttribute('src'); $('player').load(); $('nowPlaying').textContent='';
+  $('btnReplay').disabled=true; $('btnDl').disabled=true;
+  bTags=[]; front=[]; active=null; saveList(); renderListB(); toast('All clips cleared from this device');
+};
+
 // Share a clip: iPad app -> iOS share sheet (AirDrop, Messages, Files…); browsers that can share files -> system share; else download
 const CAP = window.Capacitor && window.Capacitor.Plugins;
 const canShareFiles = (()=>{ try{ return !!(navigator.canShare && navigator.canShare({files:[new File(['x'],'x.mp4',{type:'video/mp4'})]})); }catch(e){ return false; } })();
 const blobToB64 = b => new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(',')[1]); r.onerror=rej; r.readAsDataURL(b); });
 async function shareClip(){
-  const c=bClips[curId], t=bTags.find(x=>x.id===curId); if(!c||!t) return;
-  const name=`${fmt(t.t).replace(':','-')}_${t.name}.${c.ext}`.replace(/[^A-Za-z0-9._-]+/g,'_');
+  const t=bTags.find(x=>x.id===curId); if(!t) return;
+  const rec=await loadClip(curId); if(!rec) return toast('Clip not on this device');
+  const blob=new Blob([rec.buf],{type:rec.mime||'video/mp4'});
+  const name=`${fmt(t.t).replace(':','-')}_${t.name}.${rec.ext||'mp4'}`.replace(/[^A-Za-z0-9._-]+/g,'_');
   const title=`${t.name} – ${fmt(t.t)}`;
   try{
     if(CAP && CAP.Share && CAP.Filesystem){
       toast('Preparing clip…');
-      const w=await CAP.Filesystem.writeFile({path:name, data:await blobToB64(c.blob), directory:'CACHE'});
+      const w=await CAP.Filesystem.writeFile({path:name, data:await blobToB64(blob), directory:'CACHE'});
       await CAP.Share.share({title, files:[w.uri], dialogTitle:'Share clip'});
     } else if(canShareFiles){
-      await navigator.share({title, files:[new File([c.blob], name, {type:c.blob.type||'video/mp4'})]});
-    } else download(c.blob, name);
+      await navigator.share({title, files:[new File([blob], name, {type:blob.type})]});
+    } else download(blob, name);
   }catch(e){ if(!/cancel|abort/i.test(String(e&&(e.message||e.name)))) toast('Could not share: '+(e.message||e)); }
 }
 $('btnDl').onclick=shareClip;
 if((CAP && CAP.Share) || canShareFiles) $('btnDl').textContent='⇪ Share clip';
+restoreList();
 
 /* ======================== common ======================== */
 function download(blob,name){ const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),60000); }

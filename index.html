@@ -255,7 +255,7 @@ function pickMime(){
   for(const m of list) if(window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
   return '';
 }
-const recNow = () => recording ? (Date.now()-recWall)/1000 : 0;   // match time (continues across a crash restart)
+const recNow = () => recWall ? (Date.now()-recWall)/1000 : 0;   // match time (continues across a crash restart)
 
 function renderTagGrid(){
   const g=$('tagGrid'); g.innerHTML='';
@@ -340,8 +340,8 @@ async function startRecording(resume){
   writable=null; writeQ=Promise.resolve();
   if(LT){
     // Mac app: the full match is appended straight to a real file on disk – nothing is lost if anything crashes
-    if(resume){ recWall=resume.recWall; const r=await LT.resumeSession(); sessionDir=r.dir; }
-    else { recWall=Date.now(); SESSION=uid(); save('lt_session',SESSION); const r=await LT.startSession({ext, recWall, camId:$('camSel').value, micId:$('micSel').value, saveFull:$('saveFull').checked}); sessionDir=r.dir; }
+    if(resume){ recWall=resume.recWall; const r=await LT.resumeSession(); sessionDir=r.dir; firstPart=r.part; }
+    else { recWall=Date.now(); SESSION=uid(); save('lt_session',SESSION); const r=await LT.startSession({ext, recWall, camId:$('camSel').value, micId:$('micSel').value, saveFull:$('saveFull').checked}); sessionDir=r.dir; firstPart=r.part; }
   } else {
     recWall=Date.now(); SESSION=uid(); save('lt_session',SESSION);
     if($('saveFull').checked && window.showSaveFilePicker){
@@ -352,15 +352,8 @@ async function startRecording(resume){
       }catch(e){ if(e.name==='AbortError') return; console.warn(e); }
     }
   }
-  mainRec=new MediaRecorder(stream,{mimeType:mime, videoBitsPerSecond:8e6, audioBitsPerSecond:128000});
-  mainRec.ondataavailable=e=>{
-    if(!e.data.size) return;
-    const d=e.data;
-    if(LT){ if($('saveFull').checked) writeQ=writeQ.then(()=>d.arrayBuffer()).then(b=>LT.writeChunk(b)).catch(err=>console.error(err)); }
-    else if(writable) writeQ=writeQ.then(()=>writable.write(d)).catch(err=>console.error(err));
-    // never keep the full match in memory: a 90-minute match does not fit in a browser page
-  };
-  mainRec.start(2000); keepAwake();
+  mainRec = startMainRecorder(LT ? firstPart : 0);
+  keepAwake();
   recording=true;
   $('btnRec').textContent='■ Stop recording'; $('btnRec').className='b stop';
   $('timer').classList.add('rec');
@@ -371,6 +364,42 @@ async function startRecording(resume){
      'Full match NOT saved in the browser version (clips only). Use the LiveTag Mac app to record full matches.';
 }
 const prettyDir = d => d.replace(/^\/Users\/[^/]+\//,'~/');
+
+/* Full-match recorder. In the Mac app the match is split into parts of ~1.5 GB in the background,
+   because Chrome's MP4 recorder crashes once one recording passes 4 GB (about 70 minutes).
+   The next part starts ~2 s before the previous one stops, so no frame is lost. */
+let firstPart=0, rotating=false;
+const SPLIT_BYTES = +load('lt_split_bytes','') || 1.5*1024*1024*1024;
+function startMainRecorder(part){
+  // a key frame every 2 s: data reaches the disk every ~2 s, so a crash can lose at most ~2 s
+  const r=new MediaRecorder(stream,{mimeType:mime, videoBitsPerSecond:8e6, audioBitsPerSecond:128000, videoKeyFrameIntervalDuration:2000});
+  r._part=part; r._bytes=0; r._q=Promise.resolve();
+  r.ondataavailable=e=>{
+    if(!e.data.size) return;
+    const d=e.data; r._bytes+=d.size;
+    if(LT){ if(part) r._q=r._q.then(()=>d.arrayBuffer()).then(b=>LT.writeChunk(part,b)).catch(err=>console.error(err)); }
+    else if(writable) r._q=r._q.then(()=>writable.write(d)).catch(err=>console.error(err));
+    // never keep the full match in memory: a 90-minute match does not fit in a browser page
+    if(LT && part && r===mainRec && r._bytes>=SPLIT_BYTES && !rotating && recording) rotatePart();
+  };
+  r.start(2000);
+  return r;
+}
+async function rotatePart(){
+  rotating=true;
+  try{
+    const old=mainRec;
+    const n=await LT.openPart(recNow());
+    if(!recording){ await LT.closePart(n, recNow()); return; }
+    mainRec=startMainRecorder(n);
+    await sleep(2000);                                   // overlap: both files hold these 2 seconds
+    await new Promise(res=>{ old.onstop=res; old.stop(); });
+    await old._q;
+    await LT.closePart(old._part, recNow());
+    $('recInfo').textContent=`Saving to ${prettyDir(sessionDir)} · part ${n}`;
+  }catch(e){ console.error('part split failed', e); }
+  finally{ rotating=false; }
+}
 $('btnFolder').onclick=()=>LT && LT.openPath(sessionDir);
 
 async function stopRecording(){
@@ -379,9 +408,10 @@ async function stopRecording(){
   $('timer').classList.remove('rec');
   $('btnRec').textContent='● Start recording'; $('btnRec').className='b go'; updBufInfo();
   clipRecs.slice().forEach(r=>{ clearTimeout(r.timer); if(r.rec.state!=='inactive') r.rec.stop(); });
+  while(rotating) await sleep(100);
   await new Promise(res=>{ mainRec.onstop=res; mainRec.stop(); });
-  await writeQ;
-  if(LT){ await LT.endSession(); toast('Match saved'); $('recInfo').textContent=`Saved in ${prettyDir(sessionDir)}`; }
+  await mainRec._q;
+  if(LT){ await LT.endSession(recNow()); toast('Match saved'); $('recInfo').textContent=`Saved in ${prettyDir(sessionDir)}`; }
   else if(writable){ await writable.close(); writable=null; toast('Full match saved'); }
 }
 
@@ -398,7 +428,7 @@ function updBufInfo(){
 updBufInfo();
 function spawnClipRec(){
   if(!recording) return;
-  const rec=new MediaRecorder(clipStream,{mimeType:mime, videoBitsPerSecond:+$('clipQ').value, audioBitsPerSecond:96000});
+  const rec=new MediaRecorder(clipStream,{mimeType:mime, videoBitsPerSecond:+$('clipQ').value, audioBitsPerSecond:96000, videoKeyFrameIntervalDuration:1000});   // key frame every 1 s: clips include the latest second
   const r={rec, start:recNow(), chunks:[], flushWaiters:[], done:false};
   rec.onstart=()=>{ r.start=recNow(); };
   rec.ondataavailable=e=>{ if(e.data.size) r.chunks.push(e.data); const w=r.flushWaiters; r.flushWaiters=[]; w.forEach(f=>f()); };
